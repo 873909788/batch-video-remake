@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+素材/
+核验帧/
+*.mp4
+*.mov
+*.mkv
+*.wav
