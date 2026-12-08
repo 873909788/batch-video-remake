@@ -20,11 +20,14 @@
 """
 
 import argparse
+import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from difflib import SequenceMatcher
 
@@ -197,23 +200,64 @@ def understand_segment(url, shape_ref=""):
     return text, v
 
 
-def segments_hard(video, max_dur=4, min_dur=2, shape_ref=""):
-    """切片 → 逐段判裸露四条 + 商品形状；返回逐段明细。"""
-    res = call_task(f'{CLI} video segment-scenes --video-url "{video}" '
-                    f'--min-duration {min_dur} --max-duration {max_dur} '
-                    f'--segment-threshold 30 --return-segment-videos=true')
-    segs = res.get("segments") or []
+def _local_duration(video):
+    """本地 ffprobe 取时长；失败返回 0。不依赖云端探测。"""
+    code, out = run(f'ffprobe -v error -show_entries format=duration '
+                    f'-of default=nw=1:nk=1 "{video}"', timeout=120)
+    for line in str(out).splitlines():
+        line = line.strip()
+        if line and re.match(r"^\d+(\.\d+)?$", line):
+            return float(line)
+    return 0.0
+
+
+def _ff_split(video, seg=4):
+    """本地 ffmpeg 等长切片。
+
+    豆包 MediaKit 白名单不含 segment-scenes（也不含 editing 域切分工具），
+    因此切片刻在本地完成；判定标准不变：任一段命中即 FAIL。
+
+    这里必须重编码并强制每 seg 秒一个关键帧：`-c copy` 只在现有关键帧处切，
+    长 GOP 素材会整片切不开（实测 9.3s/关键帧 10s 的片子只出一个段），
+    4 秒硬扫就退化成「整片一次判定」，正是原包明令禁止的做法。
+    返回 [(start, end, 切片路径)]，按时间顺序。
+    """
+    dur = _local_duration(video)
+    tmp = tempfile.mkdtemp(prefix="segs_")
+    tpl = os.path.join(tmp, "seg_%03d.mp4")
+    code, out = run(f'ffmpeg -y -i "{video}" -c:v libx264 -preset veryfast -crf 20 '
+                    f'-force_key_frames expr:gte(t,n_forced*{seg}) '
+                    f'-c:a aac -f segment -segment_time {seg} '
+                    f'-reset_timestamps 1 "{tpl}"', timeout=900)
     rows = []
-    for s in segs:
-        u = s.get("segment_video_url")
-        if not u:
+    for f in sorted(glob.glob(os.path.join(tmp, "seg_*.mp4"))):
+        m = re.search(r"seg_(\d+)", os.path.basename(f))
+        if not m:
             continue
-        text, v = understand_segment(u, shape_ref)
+        i = int(m.group(1))
+        start = float(i * seg)
+        end = min(start + seg, dur) if dur else start + seg
+        rows.append((start, end, f))
+    if not rows:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise RuntimeError(f"ffmpeg 切片失败：未产出切片文件\n{out[-400:]}")
+    return rows
+
+
+def segments_hard(video, max_dur=4, min_dur=2, shape_ref=""):
+    """切片 → 逐段判裸露四条 + 商品形状；返回逐段明细。
+
+    切片走本地 ffmpeg（见 _ff_split），逐段仍送 video-understand-router。
+    """
+    segs = _ff_split(video, seg=int(max_dur))
+    rows = []
+    for start, end, path in segs:
+        text, v = understand_segment(path, shape_ref)
         if not v:
-            raise RuntimeError(f"第 {s.get('start_time')}s 段判定不可解析：{text[:120]}")
+            raise RuntimeError(f"第 {start}s 段判定不可解析：{text[:120]}")
         risk = {k: bool(v.get(k)) for k in
                 ("exposed_chest", "exposed_butt", "exposed_genital", "bare_torso")}
-        rows.append({"start": s.get("start_time"), "end": s.get("end_time"),
+        rows.append({"start": start, "end": end,
                      "risk": risk,
                      "bottle_present": bool(v.get("bottle_present")),
                      "bottle_shape": str(v.get("bottle_shape", "")).strip(),
@@ -251,35 +295,31 @@ def write_review_template(video, duration, outdir, chunk=5.0):
 
 
 def frames(video, outdir, interval=1.0, limit=120):
-    """按时间间隔密采帧并下载落地，供逐帧目检/人审签核。返回本地路径列表。"""
+    """按时间间隔密采帧并落地，供逐帧目检/人审签核。返回本地路径列表。
+
+    豆包 MediaKit 白名单不含 extract-frames，抽帧改由本地 ffmpeg 完成，
+    免去云端快照下载（也就没有「已完成但快照未就绪」的抢跑问题）。
+    """
     os.makedirs(outdir, exist_ok=True)
-    res = call_task(
-        f'{CLI} video extract-frames --video-url "{video}" --snapshot-type TimeInterval '
-        f'--time-interval {interval} --snapshot-limit {limit}')
-    snaps = res.get("snapshots") or []
-    urls = [s.get("image_url") for s in snaps if isinstance(s, dict) and s.get("image_url")]
-    # 任务偶有「已完成但快照未就绪」的抢跑，重查几次
-    tid = res.get("task_id")
-    tries = 0
-    while not urls and tid and tries < 3:
-        tries += 1
-        time.sleep(6)
-        again = parse_json(run(f'{CLI} shared query-task --task-id {tid} --poll-complete', 600)[1])
-        snaps = again.get("snapshots") or []
-        urls = [s.get("image_url") for s in snaps if isinstance(s, dict) and s.get("image_url")]
-    if not urls:
-        for s in deep_strings(res):
-            if s.startswith("http"):
-                urls.append(s)
-    paths = []
-    for i, u in enumerate(urls):
-        p = os.path.join(outdir, f"f{i:03d}_{i*interval:05.1f}s.jpg")
+    for f in glob.glob(os.path.join(outdir, "f*.jpg")):
         try:
-            import urllib.request
-            urllib.request.urlretrieve(u, p)
-            paths.append(p)
-        except Exception:
-            paths.append(u)
+            os.remove(f)
+        except OSError:
+            pass
+    pat = os.path.join(outdir, "f%03d.jpg")
+    code, out = run(f'ffmpeg -y -i "{video}" -vf "fps=1/{interval}" -q:v 2 '
+                    f'-frames:v {limit} "{pat}"', timeout=600)
+    raw = sorted(glob.glob(os.path.join(outdir, "f*.jpg")))
+    if not raw:
+        raise RuntimeError(f"ffmpeg 抽帧失败：未产出帧\n{out[-400:]}")
+    paths = []
+    for i, p in enumerate(raw):
+        np_ = os.path.join(outdir, f"f{i:03d}_{i*interval:05.1f}s.jpg")
+        try:
+            os.replace(p, np_)
+        except OSError:
+            np_ = p
+        paths.append(np_)
     return paths
 
 
